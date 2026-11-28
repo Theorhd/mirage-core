@@ -1374,32 +1374,50 @@ exact:bank.example.com    direct
             table.default_policy(),
             DefaultPolicy::Profile(RouteProfile::BlockQuic)
         );
-        assert!(table.len() >= 25);
+        assert!(table.len() >= 100);
 
         let pub_ip = IpAddr::V4(Ipv4Addr::new(142, 250, 74, 46));
-        let yt_quic = table.evaluate(
-            Some("rr1.googlevideo.com"),
-            pub_ip,
-            443,
-            TransportProtocol::Udp,
-            true,
-        );
-        assert_eq!(yt_quic.profile, RouteProfile::Streaming);
-        assert_eq!(yt_quic.deny, Some(RouteDenyReason::QuicBlocked));
+        for host in [
+            "rr1.googlevideo.com",
+            "video.cdninstagram.com",
+            "live.canalplus.com",
+        ] {
+            let d = table.evaluate(Some(host), pub_ip, 443, TransportProtocol::Udp, true);
+            assert_eq!(d.profile, RouteProfile::Streaming, "host {host}");
+            assert_eq!(d.deny, Some(RouteDenyReason::QuicBlocked), "host {host}");
+        }
 
-        let wa_udp = table.evaluate(
-            Some("g.whatsapp.net"),
-            pub_ip,
-            443,
-            TransportProtocol::Udp,
-            true,
-        );
-        assert_eq!(wa_udp.profile, RouteProfile::Voip);
-        assert_eq!(wa_udp.deny, None);
+        for host in [
+            "g.whatsapp.net",
+            "edge.messenger.com",
+            "global.livekit.cloud",
+        ] {
+            let d = table.evaluate(Some(host), pub_ip, 443, TransportProtocol::Udp, true);
+            assert_eq!(d.profile, RouteProfile::Voip, "host {host}");
+            assert_eq!(d.deny, None, "host {host}");
+        }
 
-        let ft_rtp = table.evaluate(None, pub_ip, 16384, TransportProtocol::Udp, true);
-        assert_eq!(ft_rtp.profile, RouteProfile::Voip);
-        assert_eq!(ft_rtp.deny, None);
+        for port in [16384u16, 16393, 3478, 9987] {
+            let d = table.evaluate(None, pub_ip, port, TransportProtocol::Udp, true);
+            assert_eq!(d.profile, RouteProfile::Voip, "port {port}");
+            assert_eq!(d.deny, None, "port {port}");
+        }
+
+        for host in [
+            "store.steampowered.com",
+            "eu.nvidiagrid.net",
+            "play.riotgames.com",
+        ] {
+            let d = table.evaluate(Some(host), pub_ip, 443, TransportProtocol::Udp, true);
+            assert_eq!(d.profile, RouteProfile::Gaming, "host {host}");
+            assert_eq!(d.deny, None, "host {host}");
+        }
+
+        for port in [3074u16, 19132, 27015, 49004] {
+            let d = table.evaluate(None, pub_ip, port, TransportProtocol::Udp, true);
+            assert_eq!(d.profile, RouteProfile::Gaming, "port {port}");
+            assert_eq!(d.deny, None, "port {port}");
+        }
         Ok(())
     }
 
