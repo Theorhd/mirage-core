@@ -652,3 +652,113 @@ async fn end_to_end_route_rules_enforcement_xudp_and_hot_reload() -> Result<(), 
     let _ = dest_stop.send(());
     Ok(())
 }
+
+#[test]
+fn cli_export_rules_and_check_validate_route_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_miraged");
+    let base = std::env::temp_dir().join(format!(
+        "miraged-cli-route-rules-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base)?;
+
+    let rules_path = base.join("route-rules.conf");
+    std::fs::write(
+        &rules_path,
+        "default = inherit\n\
+         domain:youtube.com streaming\n\
+         domain:whatsapp.net voip\n\
+         exact:bank.example.com direct\n",
+    )?;
+
+    // 1. `export-rules --format clash --fallback-block-quic`
+    let clash_out = Command::new(bin)
+        .args(["export-rules", "--format", "clash", "--rules"])
+        .arg(&rules_path)
+        .arg("--fallback-block-quic")
+        .output()?;
+    assert!(
+        clash_out.status.success(),
+        "clash export failed: {:?}",
+        clash_out.status
+    );
+    let clash_str = String::from_utf8(clash_out.stdout)?;
+    assert_eq!(
+        clash_str,
+        concat!(
+            "  - AND,((DOMAIN-SUFFIX,youtube.com),(NETWORK,UDP),(DST-PORT,443)),REJECT\n",
+            "  - DOMAIN-SUFFIX,youtube.com,PROXY\n",
+            "  - DOMAIN-SUFFIX,whatsapp.net,PROXY\n",
+            "  - DOMAIN,bank.example.com,DIRECT\n",
+            "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n",
+            "  - MATCH,PROXY\n",
+        )
+    );
+
+    // 2. `export-rules --format shadowrocket` (without --fallback-block-quic -> inherit = allow)
+    let sr_out = Command::new(bin)
+        .args(["export-rules", "--format", "shadowrocket", "--rules"])
+        .arg(&rules_path)
+        .output()?;
+    assert!(sr_out.status.success(), "shadowrocket export failed");
+    let sr_str = String::from_utf8(sr_out.stdout)?;
+    assert!(sr_str.starts_with("[Rule]\n"));
+    assert!(sr_str.contains("DOMAIN-SUFFIX,whatsapp.net,PROXY\n"));
+    assert!(sr_str.contains("DOMAIN,bank.example.com,DIRECT\n"));
+    assert!(sr_str.ends_with("FINAL,PROXY\n"));
+    assert!(!sr_str.contains("AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT"));
+
+    // 3. `--check --config` validates referenced `route-rules.conf`
+    let cfg_path = base.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+listen_addr = "127.0.0.1:8443"
+dest_addr = "127.0.0.1:9443"
+server_names = ["example.com"]
+
+[reality]
+private_keys = ["1111111111111111111111111111111111111111111111111111111111111111"]
+short_ids = ["0123abcd"]
+
+[vless]
+uuids = ["11111111-1111-4111-8111-111111111111"]
+route_rules = "route-rules.conf"
+"#,
+    )?;
+    let check_ok = Command::new(bin)
+        .args(["--check", "--config"])
+        .arg(&cfg_path)
+        .output()?;
+    assert!(check_ok.status.success());
+
+    // 4. Invalid rules file fails both `export-rules` (with sanitized line info) and `--check`.
+    std::fs::write(&rules_path, "domain:secret-host.corp bogus\n")?;
+    let export_err = Command::new(bin)
+        .args(["export-rules", "--format", "clash", "--rules"])
+        .arg(&rules_path)
+        .output()?;
+    assert!(!export_err.status.success());
+    let stderr = String::from_utf8(export_err.stderr)?;
+    assert!(stderr.contains("line 1"));
+    assert!(!stderr.contains("secret-host.corp"));
+
+    let check_err = Command::new(bin)
+        .args(["--check", "--config"])
+        .arg(&cfg_path)
+        .output()?;
+    assert!(!check_err.status.success());
+
+    // 5. Invalid format fails cleanly.
+    let bad_fmt = Command::new(bin)
+        .args(["export-rules", "--format", "unknown", "--rules"])
+        .arg(&rules_path)
+        .output()?;
+    assert!(!bad_fmt.status.success());
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

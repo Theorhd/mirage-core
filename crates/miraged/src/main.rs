@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use miraged::config::Config;
+use miraged::config::{load_route_table_file, Config};
 use miraged::error::DaemonError;
 use miraged::hardening;
 use miraged::keygen;
@@ -18,10 +18,25 @@ use tracing::Level;
 
 const DEFAULT_CONFIG_PATH: &str = "/run/secrets/config.toml";
 
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Clash,
+    Shadowrocket,
+}
+
 enum CliAction {
-    Serve { config_path: PathBuf },
-    CheckConfig { config_path: PathBuf },
+    Serve {
+        config_path: PathBuf,
+    },
+    CheckConfig {
+        config_path: PathBuf,
+    },
     Keygen,
+    ExportRules {
+        format: ExportFormat,
+        rules_path: PathBuf,
+        fallback_block_quic: bool,
+    },
 }
 
 fn validate_config_path(path: &OsStr) -> Result<PathBuf, DaemonError> {
@@ -46,6 +61,51 @@ fn parse_cli() -> Result<CliAction, DaemonError> {
             return Err(DaemonError::InvalidArguments);
         }
         return Ok(CliAction::Keygen);
+    }
+
+    if first == "export-rules" {
+        let mut format: Option<ExportFormat> = None;
+        let mut rules_path: Option<PathBuf> = None;
+        let mut fallback_block_quic = false;
+
+        while let Some(arg) = args.next() {
+            if arg == "--format" {
+                if format.is_some() {
+                    return Err(DaemonError::InvalidArguments);
+                }
+                let Some(val) = args.next() else {
+                    return Err(DaemonError::InvalidArguments);
+                };
+                format = if val == "clash" {
+                    Some(ExportFormat::Clash)
+                } else if val == "shadowrocket" {
+                    Some(ExportFormat::Shadowrocket)
+                } else {
+                    return Err(DaemonError::InvalidArguments);
+                };
+            } else if arg == "--rules" {
+                if rules_path.is_some() {
+                    return Err(DaemonError::InvalidArguments);
+                }
+                let Some(path) = args.next() else {
+                    return Err(DaemonError::InvalidArguments);
+                };
+                rules_path = Some(validate_config_path(&path)?);
+            } else if arg == "--fallback-block-quic" {
+                fallback_block_quic = true;
+            } else {
+                return Err(DaemonError::InvalidArguments);
+            }
+        }
+
+        let (Some(format), Some(rules_path)) = (format, rules_path) else {
+            return Err(DaemonError::InvalidArguments);
+        };
+        return Ok(CliAction::ExportRules {
+            format,
+            rules_path,
+            fallback_block_quic,
+        });
     }
 
     if first == "--check" {
@@ -211,6 +271,26 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        CliAction::ExportRules {
+            format,
+            rules_path,
+            fallback_block_quic,
+        } => match load_route_table_file(&rules_path) {
+            Ok(table) => {
+                let rendered = match format {
+                    ExportFormat::Clash => table.export_clash_rules(fallback_block_quic),
+                    ExportFormat::Shadowrocket => {
+                        table.export_shadowrocket_conf(fallback_block_quic)
+                    }
+                };
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("miraged: {err}");
+                ExitCode::FAILURE
+            }
+        },
         CliAction::CheckConfig { config_path } => match Config::from_toml_file(&config_path) {
             Ok(_) => {
                 println!("miraged: configuration valid");
