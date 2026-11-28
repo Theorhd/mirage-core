@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod egress;
 pub mod mux;
 pub mod reality;
+pub mod routing;
 pub mod tls_parser;
 pub mod vision;
 pub mod vless;
