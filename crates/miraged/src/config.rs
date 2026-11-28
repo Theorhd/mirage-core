@@ -4,10 +4,12 @@ use core::fmt;
 use core::time::Duration;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mirage_core::crypto::{ShortId, StaticPrivateKey};
 use mirage_core::egress::{is_valid_domain, normalize_ip};
+use mirage_core::routing::{RouteError, RouteTable};
 use mirage_core::tls_parser::DEFAULT_MAX_CLIENT_HELLO_BYTES;
 use mirage_core::vless::VlessUuid;
 use serde::de::{self, Visitor};
@@ -161,6 +163,44 @@ impl<'de> Deserialize<'de> for DeserializedVlessUuid {
     }
 }
 
+/// Sanitized error loading or parsing an external `route-rules.conf` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteFileError {
+    /// File could not be opened, was not a regular file, exceeded 1 MiB, or was non-UTF-8.
+    ReadFailed,
+    /// File syntax or validation failed at a specific 1-based line number.
+    Parse(RouteError),
+}
+
+impl fmt::Display for RouteFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadFailed => f.write_str("failed to read route rules file"),
+            Self::Parse(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for RouteFileError {}
+
+/// Reads and parses a `route-rules.conf` regular file on disk (bounded at 1 MiB).
+pub fn load_route_table_file(path: &Path) -> Result<RouteTable, RouteFileError> {
+    let file = std::fs::File::open(path).map_err(|_| RouteFileError::ReadFailed)?;
+    let meta = file.metadata().map_err(|_| RouteFileError::ReadFailed)?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(RouteFileError::ReadFailed);
+    }
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|_| RouteFileError::ReadFailed)?;
+    if u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_FILE_BYTES {
+        return Err(RouteFileError::ReadFailed);
+    }
+    let raw_text = String::from_utf8(raw_bytes).map_err(|_| RouteFileError::ReadFailed)?;
+    RouteTable::parse(&raw_text).map_err(RouteFileError::Parse)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawVlessConfig {
@@ -177,6 +217,8 @@ struct RawVlessConfig {
     dns_resolver: SocketAddr,
     #[serde(default)]
     allow_system_dns: bool,
+    #[serde(default)]
+    route_rules: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +332,8 @@ pub struct VlessConfig {
     ip_strategy: IpStrategy,
     dns_resolver: SocketAddr,
     allow_system_dns: bool,
+    route_rules_path: Option<PathBuf>,
+    route_table: Arc<RouteTable>,
 }
 
 impl VlessConfig {
@@ -309,6 +353,8 @@ impl VlessConfig {
             ip_strategy: IpStrategy::default(),
             dns_resolver,
             allow_system_dns,
+            route_rules_path: None,
+            route_table: Arc::new(RouteTable::default_inherit()),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -326,6 +372,25 @@ impl VlessConfig {
     pub const fn with_ip_strategy(mut self, ip_strategy: IpStrategy) -> Self {
         self.ip_strategy = ip_strategy;
         self
+    }
+
+    /// Attaches a compiled [`RouteTable`] to this VLESS configuration.
+    #[must_use]
+    pub fn with_route_table(mut self, route_table: Arc<RouteTable>) -> Self {
+        self.route_table = route_table;
+        self
+    }
+
+    /// Configures and validates the optional external `route-rules.conf` path.
+    pub fn with_route_rules_path(mut self, path: Option<PathBuf>) -> Result<Self, DaemonError> {
+        if let Some(ref p) = path {
+            let raw = p.as_os_str().as_encoded_bytes();
+            if raw.is_empty() || raw.contains(&0) {
+                return Err(DaemonError::ConfigInvalid);
+            }
+        }
+        self.route_rules_path = path;
+        Ok(self)
     }
 
     fn validate(&self) -> Result<(), DaemonError> {
@@ -379,6 +444,18 @@ impl VlessConfig {
     pub const fn allow_system_dns(&self) -> bool {
         self.allow_system_dns
     }
+
+    /// Returns the optional configured `route-rules.conf` file path.
+    #[must_use]
+    pub fn route_rules_path(&self) -> Option<&Path> {
+        self.route_rules_path.as_deref()
+    }
+
+    /// Returns the compiled routing rules table (defaults to `DefaultPolicy::Inherit`).
+    #[must_use]
+    pub fn route_table(&self) -> &Arc<RouteTable> {
+        &self.route_table
+    }
 }
 
 impl fmt::Debug for VlessConfig {
@@ -390,6 +467,7 @@ impl fmt::Debug for VlessConfig {
             .field("block_quic", &self.block_quic)
             .field("ip_strategy", &self.ip_strategy)
             .field("allow_system_dns", &self.allow_system_dns)
+            .field("route_rules_count", &self.route_table.len())
             .finish()
     }
 }
@@ -609,7 +687,27 @@ impl Config {
             String::from_utf8(core::mem::take(&mut *raw_bytes))
                 .map_err(|_| DaemonError::ConfigInvalid)?,
         );
-        Self::from_toml_str(&raw_text)
+        let mut cfg = Self::from_toml_str(&raw_text)?;
+        if let Some(vless) = cfg.vless.as_mut() {
+            if let Some(rules_rel_or_abs) = vless.route_rules_path.clone() {
+                let resolved_path = if rules_rel_or_abs.is_relative() {
+                    match path.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => {
+                            parent.join(&rules_rel_or_abs)
+                        }
+                        _ => rules_rel_or_abs,
+                    }
+                } else {
+                    rules_rel_or_abs
+                };
+                let table = load_route_table_file(&resolved_path).map_err(|err| match err {
+                    RouteFileError::ReadFailed => DaemonError::ConfigReadFailed,
+                    RouteFileError::Parse(_) => DaemonError::ConfigInvalid,
+                })?;
+                vless.route_table = Arc::new(table);
+            }
+        }
+        Ok(cfg)
     }
 
     /// Parses and validates configuration from a TOML string.
@@ -656,7 +754,8 @@ impl Config {
                 vc.allow_system_dns,
             )?
             .with_block_quic(vc.block_quic)
-            .with_ip_strategy(vc.ip_strategy);
+            .with_ip_strategy(vc.ip_strategy)
+            .with_route_rules_path(vc.route_rules.map(PathBuf::from))?;
             cfg = cfg.with_vless(validated_vc)?;
         }
         Ok(cfg)
@@ -1000,6 +1099,83 @@ mod tests {
             Config::from_toml_str(ip_sni).err(),
             Some(DaemonError::ConfigInvalid)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn loads_relative_route_rules_file_and_rejects_invalid_rules(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let base =
+            std::env::temp_dir().join(format!("miraged-route-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base)?;
+
+        let rules_path = base.join("route-rules.conf");
+        std::fs::write(
+            &rules_path,
+            "default = block-quic\ndomain:youtube.com streaming\ndomain:whatsapp.net voip\n",
+        )?;
+
+        let cfg_path = base.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+listen_addr = "127.0.0.1:8443"
+dest_addr = "127.0.0.1:9443"
+server_names = ["example.com"]
+
+[reality]
+private_keys = ["1111111111111111111111111111111111111111111111111111111111111111"]
+short_ids = ["0123abcd"]
+
+[vless]
+uuids = ["11111111-1111-4111-8111-111111111111"]
+route_rules = "route-rules.conf"
+"#,
+        )?;
+
+        let cfg = Config::from_toml_file(&cfg_path)?;
+        let vless = cfg.vless().ok_or("missing vless config")?;
+        assert_eq!(vless.route_table().len(), 2);
+        assert_eq!(
+            vless.route_rules_path(),
+            Some(Path::new("route-rules.conf"))
+        );
+
+        // Corrupt rules file must cause Config::from_toml_file to fail with ConfigInvalid.
+        std::fs::write(&rules_path, "domain:example.com bogus-profile\n")?;
+        assert_eq!(
+            Config::from_toml_file(&cfg_path).err(),
+            Some(DaemonError::ConfigInvalid)
+        );
+
+        // Missing rules file must fail with ConfigReadFailed.
+        std::fs::remove_file(&rules_path)?;
+        assert_eq!(
+            Config::from_toml_file(&cfg_path).err(),
+            Some(DaemonError::ConfigReadFailed)
+        );
+
+        // Empty route_rules path must fail Config::from_toml_str without filesystem I/O.
+        let empty_path_toml = r#"
+listen_addr = "127.0.0.1:8443"
+dest_addr = "127.0.0.1:9443"
+server_names = ["example.com"]
+
+[reality]
+private_keys = ["1111111111111111111111111111111111111111111111111111111111111111"]
+short_ids = ["0123abcd"]
+
+[vless]
+uuids = ["11111111-1111-4111-8111-111111111111"]
+route_rules = ""
+"#;
+        assert_eq!(
+            Config::from_toml_str(empty_path_toml).err(),
+            Some(DaemonError::ConfigInvalid)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

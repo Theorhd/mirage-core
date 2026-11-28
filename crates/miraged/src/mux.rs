@@ -772,7 +772,7 @@ async fn handle_decoded_mux_frame(frame: MuxFrame, state: &mut MuxLoopState) {
                         return;
                     }
                     let id = frame.id;
-                    let egress = state.egress_ctx;
+                    let egress = state.egress_ctx.clone();
                     let resolver = state.dns_resolver.as_ref().map(Arc::clone);
                     let tx_out = state.mux_tx.clone();
                     let m = Arc::clone(&state.metrics);
@@ -937,14 +937,14 @@ async fn dispatch_udp_payload(
 
     let dest_sock = if let Some(sock_addr) = cached_hit {
         Some(sock_addr)
-    } else if let Some(targets) = state.egress_ctx.try_resolve_cached_and_validate(
+    } else if let Some(resolved) = state.egress_ctx.try_resolve_cached_and_validate(
         &target.address,
         target.port,
         TransportProtocol::Udp,
         state.dns_resolver.as_deref(),
         &state.metrics,
     ) {
-        let Some(&sa) = targets.first() else {
+        let Some(&sa) = resolved.addrs.first() else {
             // Denied by egress policy or negative DNS cache: return BEFORE allocating NAT entry (SEC-09).
             return;
         };
@@ -966,7 +966,7 @@ async fn dispatch_udp_payload(
         }
         let target_owned = target.clone();
         let payload_owned = Zeroizing::new(payload.to_vec());
-        let egress = state.egress_ctx;
+        let egress = state.egress_ctx.clone();
         let resolver = state.dns_resolver.as_ref().map(Arc::clone);
         let key = sub.key;
         let cache_slot = Arc::clone(&sub.resolved_cache);
@@ -975,7 +975,7 @@ async fn dispatch_udp_payload(
         let m = Arc::clone(&state.metrics);
         state.udp_dns_tasks.spawn(async move {
             let _permit = permit;
-            let targets = egress
+            let resolved = egress
                 .resolve_and_validate(
                     &target_owned.address,
                     target_owned.port,
@@ -984,7 +984,7 @@ async fn dispatch_udp_payload(
                     &m,
                 )
                 .await;
-            let Some(&sock_addr) = targets.first() else {
+            let Some(&sock_addr) = resolved.addrs.first() else {
                 return;
             };
             {
@@ -1034,7 +1034,7 @@ async fn dispatch_udp_payload(
         dest_sock.is_ipv6(),
         entry,
         Arc::clone(&state.udp_table),
-        state.egress_ctx,
+        state.egress_ctx.clone(),
         Arc::clone(&state.metrics),
     )
     .await
@@ -1206,7 +1206,7 @@ async fn run_mux_tcp_substream(
     mux_tx: mpsc::Sender<MuxFrame>,
     metrics: Arc<Metrics>,
 ) {
-    let targets = egress
+    let resolved = egress
         .resolve_and_validate(
             &target.address,
             target.port,
@@ -1215,13 +1215,13 @@ async fn run_mux_tcp_substream(
             &metrics,
         )
         .await;
-    if targets.is_empty() {
+    if resolved.is_empty() {
         send_mux_end(&mux_tx, id, true).await;
         return;
     }
 
     let Some(upstream) = connect_happy_eyeballs_with_options(
-        &targets,
+        &resolved.addrs,
         egress.happy_eyeballs_delay,
         egress.tcp_keepalive,
     )

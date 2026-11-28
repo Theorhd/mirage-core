@@ -1052,7 +1052,7 @@ async fn drive_authenticated_session(
         VlessCommand::Mux => return,
     };
 
-    let targets = egress_ctx
+    let resolved = egress_ctx
         .resolve_and_validate(
             &req.address,
             req.port,
@@ -1061,7 +1061,7 @@ async fn drive_authenticated_session(
             &metrics,
         )
         .await;
-    if targets.is_empty() {
+    if resolved.is_empty() {
         return;
     }
 
@@ -1074,7 +1074,7 @@ async fn drive_authenticated_session(
                 tls_writer,
                 req,
                 trailing_app_data,
-                targets: &targets,
+                targets: &resolved.addrs,
                 config,
                 metrics: Arc::clone(&metrics),
             })
@@ -1087,7 +1087,7 @@ async fn drive_authenticated_session(
                 tls_reader,
                 tls_writer,
                 trailing_app_data,
-                &targets,
+                &resolved.addrs,
                 config.udp_idle_timeout(),
                 &metrics,
             )

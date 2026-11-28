@@ -45,6 +45,7 @@ pub struct Metrics {
     dest_profile_cache_hits: PaddedAtomicU64,
     xudp_dropped: PaddedAtomicU64,
     quic_blocked: PaddedAtomicU64,
+    route_blocked: PaddedAtomicU64,
     splice_direct_copies: PaddedAtomicU64,
 }
 
@@ -145,6 +146,10 @@ impl Metrics {
 
     pub fn inc_quic_blocked(&self) {
         self.quic_blocked.inc();
+    }
+
+    pub fn inc_route_blocked(&self) {
+        self.route_blocked.inc();
     }
 
     pub fn inc_splice_direct_copies(&self) {
@@ -264,6 +269,11 @@ impl Metrics {
     #[must_use]
     pub fn quic_blocked(&self) -> u64 {
         self.quic_blocked.get()
+    }
+
+    #[must_use]
+    pub fn route_blocked(&self) -> u64 {
+        self.route_blocked.get()
     }
 
     #[must_use]

@@ -3,8 +3,12 @@
 
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
+use std::sync::Arc;
 
 use mirage_core::egress::{normalize_ip, EgressPolicy, TransportProtocol};
+use mirage_core::routing::{
+    PreDnsDecision, RouteDecision, RouteDenyReason, RouteProfile, RouteTable,
+};
 use mirage_core::vless::VlessAddress;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -26,8 +30,23 @@ const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Overall budget for establishing an outbound TCP connection.
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Validated outbound socket addresses paired with the selected [`RouteProfile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTargets {
+    pub addrs: Vec<SocketAddr>,
+    pub profile: RouteProfile,
+}
+
+impl ResolvedTargets {
+    /// Returns `true` when no permitted destination addresses remain.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.addrs.is_empty()
+    }
+}
+
 /// Owned, `'static` egress policy context usable across spawned Mux tasks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EgressContext {
     pub listen_addr: SocketAddr,
     pub dest_addr: SocketAddr,
@@ -39,16 +58,13 @@ pub struct EgressContext {
     pub happy_eyeballs_delay: Duration,
     pub tcp_keepalive: Duration,
     pub half_close_timeout: Duration,
+    pub route_table: Arc<RouteTable>,
 }
 
 impl EgressContext {
     /// Captures egress policy bounds from active daemon config and socket local IP.
     #[must_use]
-    pub const fn from_config(
-        config: &Config,
-        vless_cfg: &VlessConfig,
-        local_ip: Option<IpAddr>,
-    ) -> Self {
+    pub fn from_config(config: &Config, vless_cfg: &VlessConfig, local_ip: Option<IpAddr>) -> Self {
         Self {
             listen_addr: config.listen_addr(),
             dest_addr: config.dest_addr(),
@@ -60,6 +76,7 @@ impl EgressContext {
             happy_eyeballs_delay: config.happy_eyeballs_delay(),
             tcp_keepalive: config.tcp_keepalive(),
             half_close_timeout: config.half_close_timeout(),
+            route_table: Arc::clone(vless_cfg.route_table()),
         }
     }
 
@@ -87,10 +104,12 @@ impl EgressContext {
             }
         }
 
+        // Anti-SSRF only: `RouteTable` owns all QUIC/TCP/UDP transport routing decisions
+        // (inheriting `self.block_quic` when no explicit rule or `default = ...` overrides it).
         EgressPolicy {
             allow_private_egress: self.allow_private_egress,
             allow_smtp_port_25: self.allow_smtp_port_25,
-            block_quic: self.block_quic,
+            block_quic: false,
             blocked_ips,
         }
     }
@@ -112,43 +131,70 @@ impl EgressContext {
         validated.port() == self.dest_addr.port() && norm_ip == dest_norm
     }
 
+    fn record_route_deny(reason: RouteDenyReason, metrics: &Metrics) {
+        match reason {
+            RouteDenyReason::QuicBlocked => metrics.inc_quic_blocked(),
+            RouteDenyReason::RuleBlocked => metrics.inc_route_blocked(),
+        }
+        metrics.inc_egress_blocked();
+    }
+
     fn validate_candidates(
         &self,
+        domain: Option<&str>,
         candidate_ips: &[IpAddr],
         port: u16,
         proto: TransportProtocol,
+        pre_decision: Option<RouteDecision>,
         metrics: &Metrics,
-    ) -> Vec<SocketAddr> {
-        if proto == TransportProtocol::Udp && port == 443 && self.block_quic {
-            metrics.inc_quic_blocked();
-            metrics.inc_egress_blocked();
-            return Vec::new();
-        }
+    ) -> ResolvedTargets {
+        let default_profile = pre_decision.map_or(RouteProfile::Allow, |d| d.profile);
         if candidate_ips.is_empty() {
-            return Vec::new();
+            return ResolvedTargets {
+                addrs: Vec::new(),
+                profile: default_profile,
+            };
         }
 
         let policy = self.build_policy();
         let mut v6 = Vec::new();
         let mut v4 = Vec::new();
+        let mut chosen_profile: Option<RouteProfile> = None;
+        let mut last_route_deny: Option<RouteDenyReason> = None;
+        let mut last_denied_profile: Option<RouteProfile> = None;
+
         for &ip in candidate_ips {
             if self.ip_strategy == IpStrategy::V4Only && ip.is_ipv6() {
                 continue;
             }
-            if let Ok(validated) = policy.validate_target(ip, port, proto) {
-                if self.is_self_loop_socket(validated) {
-                    continue;
-                }
-                match validated {
-                    SocketAddr::V6(_) => {
-                        if !v6.contains(&validated) {
-                            v6.push(validated);
-                        }
+            // Anti-SSRF ALWAYS runs first and cannot be bypassed by `route-rules.conf`.
+            let Ok(validated) = policy.validate_target(ip, port, proto) else {
+                continue;
+            };
+            if self.is_self_loop_socket(validated) {
+                continue;
+            }
+
+            let decision = pre_decision.unwrap_or_else(|| {
+                self.route_table
+                    .evaluate(domain, validated.ip(), port, proto, self.block_quic)
+            });
+            if let Some(reason) = decision.deny {
+                last_route_deny = Some(reason);
+                last_denied_profile = Some(decision.profile);
+                continue;
+            }
+
+            let _ = chosen_profile.get_or_insert(decision.profile);
+            match validated {
+                SocketAddr::V6(_) => {
+                    if !v6.contains(&validated) {
+                        v6.push(validated);
                     }
-                    SocketAddr::V4(_) => {
-                        if !v4.contains(&validated) {
-                            v4.push(validated);
-                        }
+                }
+                SocketAddr::V4(_) => {
+                    if !v4.contains(&validated) {
+                        v4.push(validated);
                     }
                 }
             }
@@ -156,14 +202,26 @@ impl EgressContext {
 
         let interleaved = interleave_happy_eyeballs(&v4, &v6, self.ip_strategy);
         if interleaved.is_empty() {
-            metrics.inc_egress_blocked();
+            if let Some(reason) = last_route_deny {
+                Self::record_route_deny(reason, metrics);
+            } else {
+                metrics.inc_egress_blocked();
+            }
+            return ResolvedTargets {
+                addrs: Vec::new(),
+                profile: last_denied_profile.unwrap_or(default_profile),
+            };
         }
-        interleaved
+
+        ResolvedTargets {
+            addrs: interleaved,
+            profile: chosen_profile.unwrap_or(default_profile),
+        }
     }
 
-    /// Synchronous cache-only lookup + `EgressPolicy` validation.
+    /// Synchronous cache-only lookup + `RouteTable` + `EgressPolicy` validation.
     ///
-    /// Returns `Some(targets)` for literal IPs, blocked QUIC, or DNS cache/negative hits;
+    /// Returns `Some(targets)` for literal IPs, pre-DNS route denials, or DNS cache/negative hits;
     /// returns `None` ONLY when a domain requires an asynchronous DNS network query.
     #[must_use]
     pub fn try_resolve_cached_and_validate(
@@ -173,36 +231,75 @@ impl EgressContext {
         proto: TransportProtocol,
         dns_resolver: Option<&DnsResolver>,
         metrics: &Metrics,
-    ) -> Option<Vec<SocketAddr>> {
-        if proto == TransportProtocol::Udp && port == 443 && self.block_quic {
-            metrics.inc_quic_blocked();
-            metrics.inc_egress_blocked();
-            return Some(Vec::new());
-        }
+    ) -> Option<ResolvedTargets> {
+        let (domain, literal_ip) = match addr {
+            VlessAddress::Ipv4(v4) => (None, Some(IpAddr::V4(*v4))),
+            VlessAddress::Ipv6(v6) => (None, Some(IpAddr::V6(*v6))),
+            VlessAddress::Domain(d) => (Some(d.as_str()), None),
+        };
+
+        let pre_decision = match self.route_table.evaluate_pre_dns(
+            domain,
+            literal_ip,
+            port,
+            proto,
+            self.block_quic,
+        ) {
+            PreDnsDecision::Final(decision) => {
+                if let Some(reason) = decision.deny {
+                    Self::record_route_deny(reason, metrics);
+                    return Some(ResolvedTargets {
+                        addrs: Vec::new(),
+                        profile: decision.profile,
+                    });
+                }
+                Some(decision)
+            }
+            PreDnsDecision::NeedDns => None,
+        };
 
         let v4_only = self.ip_strategy == IpStrategy::V4Only;
         match addr {
-            VlessAddress::Ipv4(v4) => {
-                Some(self.validate_candidates(&[IpAddr::V4(*v4)], port, proto, metrics))
-            }
-            VlessAddress::Ipv6(v6) => {
-                Some(self.validate_candidates(&[IpAddr::V6(*v6)], port, proto, metrics))
-            }
-            VlessAddress::Domain(domain) => {
+            VlessAddress::Ipv4(v4) => Some(self.validate_candidates(
+                None,
+                &[IpAddr::V4(*v4)],
+                port,
+                proto,
+                pre_decision,
+                metrics,
+            )),
+            VlessAddress::Ipv6(v6) => Some(self.validate_candidates(
+                None,
+                &[IpAddr::V6(*v6)],
+                port,
+                proto,
+                pre_decision,
+                metrics,
+            )),
+            VlessAddress::Domain(d) => {
                 let resolver = dns_resolver?;
-                match resolver.lookup_cached(domain, v4_only) {
-                    CachedLookup::Hit(ips) => {
-                        Some(self.validate_candidates(&ips, port, proto, metrics))
-                    }
-                    CachedLookup::NegativeHit => Some(Vec::new()),
+                match resolver.lookup_cached(d, v4_only) {
+                    CachedLookup::Hit(ips) => Some(self.validate_candidates(
+                        Some(d.as_str()),
+                        &ips,
+                        port,
+                        proto,
+                        pre_decision,
+                        metrics,
+                    )),
+                    CachedLookup::NegativeHit => Some(ResolvedTargets {
+                        addrs: Vec::new(),
+                        profile: pre_decision.map_or(RouteProfile::Allow, |dec| dec.profile),
+                    }),
                     CachedLookup::Miss => None,
                 }
             }
         }
     }
 
-    /// Evaluates `EgressPolicy` over `(addr, port)` and returns all permitted
-    /// socket addresses interleaved for Happy Eyeballs dialing.
+    /// Evaluates `RouteTable` and `EgressPolicy` over `(addr, port)` and returns
+    /// permitted socket addresses interleaved for Happy Eyeballs dialing plus the
+    /// selected [`RouteProfile`].
     pub async fn resolve_and_validate(
         &self,
         addr: &VlessAddress,
@@ -210,29 +307,65 @@ impl EgressContext {
         proto: TransportProtocol,
         dns_resolver: Option<&DnsResolver>,
         metrics: &Metrics,
-    ) -> Vec<SocketAddr> {
-        if proto == TransportProtocol::Udp && port == 443 && self.block_quic {
-            metrics.inc_quic_blocked();
-            metrics.inc_egress_blocked();
-            return Vec::new();
-        }
+    ) -> ResolvedTargets {
+        let (domain, literal_ip) = match addr {
+            VlessAddress::Ipv4(v4) => (None, Some(IpAddr::V4(*v4))),
+            VlessAddress::Ipv6(v6) => (None, Some(IpAddr::V6(*v6))),
+            VlessAddress::Domain(d) => (Some(d.as_str()), None),
+        };
+
+        let pre_decision = match self.route_table.evaluate_pre_dns(
+            domain,
+            literal_ip,
+            port,
+            proto,
+            self.block_quic,
+        ) {
+            PreDnsDecision::Final(decision) => {
+                if let Some(reason) = decision.deny {
+                    Self::record_route_deny(reason, metrics);
+                    return ResolvedTargets {
+                        addrs: Vec::new(),
+                        profile: decision.profile,
+                    };
+                }
+                Some(decision)
+            }
+            PreDnsDecision::NeedDns => None,
+        };
 
         let v4_only = self.ip_strategy == IpStrategy::V4Only;
         match addr {
-            VlessAddress::Ipv4(v4) => {
-                self.validate_candidates(&[IpAddr::V4(*v4)], port, proto, metrics)
-            }
-            VlessAddress::Ipv6(v6) => {
-                self.validate_candidates(&[IpAddr::V6(*v6)], port, proto, metrics)
-            }
-            VlessAddress::Domain(domain) => {
+            VlessAddress::Ipv4(v4) => self.validate_candidates(
+                None,
+                &[IpAddr::V4(*v4)],
+                port,
+                proto,
+                pre_decision,
+                metrics,
+            ),
+            VlessAddress::Ipv6(v6) => self.validate_candidates(
+                None,
+                &[IpAddr::V6(*v6)],
+                port,
+                proto,
+                pre_decision,
+                metrics,
+            ),
+            VlessAddress::Domain(d) => {
                 let Some(resolver) = dns_resolver else {
-                    return Vec::new();
+                    return ResolvedTargets {
+                        addrs: Vec::new(),
+                        profile: pre_decision.map_or(RouteProfile::Allow, |dec| dec.profile),
+                    };
                 };
-                let Some(ips) = resolver.resolve_for_strategy(domain, v4_only).await else {
-                    return Vec::new();
+                let Some(ips) = resolver.resolve_for_strategy(d, v4_only).await else {
+                    return ResolvedTargets {
+                        addrs: Vec::new(),
+                        profile: pre_decision.map_or(RouteProfile::Allow, |dec| dec.profile),
+                    };
                 };
-                self.validate_candidates(&ips, port, proto, metrics)
+                self.validate_candidates(Some(d.as_str()), &ips, port, proto, pre_decision, metrics)
             }
         }
     }
@@ -359,4 +492,134 @@ pub async fn connect_happy_eyeballs_with_options(
     .await;
 
     res.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::net::Ipv4Addr;
+
+    fn test_ctx(
+        rules: &str,
+        block_quic: bool,
+        allow_private: bool,
+    ) -> Result<EgressContext, Box<dyn std::error::Error>> {
+        let table = Arc::new(RouteTable::parse(rules)?);
+        Ok(EgressContext {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 8443)),
+            dest_addr: SocketAddr::from(([203, 0, 113, 10], 443)),
+            local_ip: None,
+            allow_private_egress: allow_private,
+            allow_smtp_port_25: false,
+            block_quic,
+            ip_strategy: IpStrategy::PreferV4,
+            happy_eyeballs_delay: Duration::from_millis(75),
+            tcp_keepalive: Duration::from_secs(30),
+            half_close_timeout: Duration::from_secs(10),
+            route_table: table,
+        })
+    }
+
+    #[test]
+    fn voip_rule_overrides_global_block_quic_and_streaming_blocks_pre_dns(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = test_ctx(
+            "default = block-quic\n\
+             domain:youtube.com streaming\n\
+             cidr:17.0.0.0/8 voip\n\
+             domain:tcp.example tcp-only\n",
+            true,
+            false,
+        )?;
+        let metrics = Metrics::new();
+
+        // Streaming domain blocks UDP/443 pre-DNS (no DNS resolver needed!).
+        let yt = ctx.try_resolve_cached_and_validate(
+            &VlessAddress::Domain("rr1.youtube.com".to_owned()),
+            443,
+            TransportProtocol::Udp,
+            None,
+            &metrics,
+        );
+        let yt_res = yt.ok_or("expected pre-DNS denial for streaming UDP/443")?;
+        assert!(yt_res.is_empty());
+        assert_eq!(yt_res.profile, RouteProfile::Streaming);
+        assert_eq!(metrics.quic_blocked(), 1);
+        assert_eq!(metrics.egress_blocked(), 1);
+
+        // VoIP CIDR allows UDP/443 even though global block_quic = true.
+        let ft = ctx.try_resolve_cached_and_validate(
+            &VlessAddress::Ipv4(Ipv4Addr::new(17, 253, 144, 10)),
+            443,
+            TransportProtocol::Udp,
+            None,
+            &metrics,
+        );
+        let ft_res = ft.ok_or("expected literal IP resolution")?;
+        assert_eq!(
+            ft_res.addrs,
+            vec![SocketAddr::from(([17, 253, 144, 10], 443))]
+        );
+        assert_eq!(ft_res.profile, RouteProfile::Voip);
+
+        // Unmatched public IP falls back to default = block-quic.
+        let other = ctx.try_resolve_cached_and_validate(
+            &VlessAddress::Ipv4(Ipv4Addr::new(1, 1, 1, 1)),
+            443,
+            TransportProtocol::Udp,
+            None,
+            &metrics,
+        );
+        let other_res = other.ok_or("expected literal IP denial")?;
+        assert!(other_res.is_empty());
+        assert_eq!(metrics.quic_blocked(), 2);
+
+        // `tcp-only` blocks UDP on non-443 ports and increments `route_blocked`.
+        let tcp_only_ctx = test_ctx("domain:tcp.example tcp-only\n", false, false)?;
+        let m2 = Metrics::new();
+        let denied = tcp_only_ctx.try_resolve_cached_and_validate(
+            &VlessAddress::Domain("tcp.example".to_owned()),
+            53,
+            TransportProtocol::Udp,
+            None,
+            &m2,
+        );
+        let denied_res = denied.ok_or("expected pre-DNS denial for tcp-only")?;
+        assert!(denied_res.is_empty());
+        assert_eq!(m2.route_blocked(), 1);
+        assert_eq!(m2.quic_blocked(), 0);
+        assert_eq!(m2.egress_blocked(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn anti_ssrf_always_overrides_permissive_route_rules() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ctx = test_ctx(
+            "cidr:127.0.0.0/8 allow\ncidr:10.0.0.0/8 voip\n",
+            false,
+            false,
+        )?;
+        let metrics = Metrics::new();
+
+        let loopback = ctx.try_resolve_cached_and_validate(
+            &VlessAddress::Ipv4(Ipv4Addr::LOCALHOST),
+            443,
+            TransportProtocol::Tcp,
+            None,
+            &metrics,
+        );
+        assert!(loopback.is_some_and(|r| r.is_empty()));
+
+        let private = ctx.try_resolve_cached_and_validate(
+            &VlessAddress::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
+            3478,
+            TransportProtocol::Udp,
+            None,
+            &metrics,
+        );
+        assert!(private.is_some_and(|r| r.is_empty()));
+        assert_eq!(metrics.egress_blocked(), 2);
+        Ok(())
+    }
 }
