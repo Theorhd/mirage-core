@@ -17,6 +17,7 @@ use mirage_core::mux::{
     decode_mux_frame, encode_mux_frame_into, MuxFrame, MuxNetwork, MuxStatus, MuxTarget,
 };
 use mirage_core::reality::{RealityTlsReader, RealityTlsWriter};
+use mirage_core::routing::RouteProfile;
 use mirage_core::tls_parser::MAX_TLS_RECORD_FRAGMENT;
 use mirage_core::vless::{encode_vless_response_header, VlessAddress, VlessUuid};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,7 +29,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::dns::DnsResolver;
 use crate::metrics::Metrics;
-use crate::net_opt::{timeout_with_half_close, tune_udp_socket, HalfCloseSignal, RelayElapsed};
+use crate::net_opt::{
+    effective_tcp_keepalive, effective_udp_buffer_bytes, effective_udp_idle_timeout,
+    timeout_with_half_close, tune_udp_socket, HalfCloseSignal, RelayElapsed,
+    UDP_SOCKET_BUFFER_BYTES,
+};
 use crate::outbound::{connect_happy_eyeballs_with_options, EgressContext};
 
 /// Maximum buffered undecoded Mux stream bytes per connection (`256 KiB`).
@@ -71,9 +76,6 @@ const MUX_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Idle timeout for Full-Cone XUDP NAT sockets.
 const XUDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Per-socket kernel buffer size for XUDP Full-Cone sockets (`512 KiB`).
-const XUDP_UDP_SOCKET_BUFFER_BYTES: usize = 512 * 1024;
-
 /// Maximum UDP datagram payload accepted by XUDP NAT receivers.
 const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
 
@@ -91,10 +93,13 @@ struct UdpNatEntry {
     v6_reader: Mutex<Option<AbortHandle>>,
     active_sink: Mutex<Option<(u16, mpsc::Sender<MuxFrame>)>>,
     last_active_ms: AtomicU64,
+    idle_timeout_ms: AtomicU64,
+    allow_udp_443: AtomicBool,
 }
 
 impl UdpNatEntry {
     fn new(now_ms: u64, session_id: u16, tx: mpsc::Sender<MuxFrame>) -> Self {
+        let default_idle_ms = u64::try_from(XUDP_IDLE_TIMEOUT.as_millis()).unwrap_or(120_000);
         Self {
             closed: AtomicBool::new(false),
             v4_sock: tokio::sync::Mutex::new(None),
@@ -103,7 +108,27 @@ impl UdpNatEntry {
             v6_reader: Mutex::new(None),
             active_sink: Mutex::new(Some((session_id, tx))),
             last_active_ms: AtomicU64::new(now_ms),
+            idle_timeout_ms: AtomicU64::new(default_idle_ms),
+            allow_udp_443: AtomicBool::new(false),
         }
+    }
+
+    fn apply_profile(&self, profile: RouteProfile, dest_port: u16) {
+        let target_ms =
+            u64::try_from(effective_udp_idle_timeout(XUDP_IDLE_TIMEOUT, profile).as_millis())
+                .unwrap_or(300_000);
+        self.idle_timeout_ms.fetch_max(target_ms, Ordering::Relaxed);
+        if dest_port == 443 {
+            self.allow_udp_443.store(true, Ordering::Release);
+        }
+    }
+
+    fn idle_timeout_ms(&self) -> u64 {
+        self.idle_timeout_ms.load(Ordering::Relaxed)
+    }
+
+    fn allows_udp_443(&self) -> bool {
+        self.allow_udp_443.load(Ordering::Acquire)
     }
 
     fn is_closed(&self) -> bool {
@@ -182,10 +207,12 @@ impl UdpTableState {
         Some(removed)
     }
 
-    fn prune_idle(&mut self, now_ms: u64, idle_ms: u64) {
+    fn prune_idle(&mut self, now_ms: u64) {
         let mut expired = Vec::new();
         for (&key, entry) in &self.entries {
-            if now_ms.saturating_sub(entry.last_active_ms.load(Ordering::Relaxed)) >= idle_ms {
+            let entry_idle_ms = entry.idle_timeout_ms();
+            if now_ms.saturating_sub(entry.last_active_ms.load(Ordering::Relaxed)) >= entry_idle_ms
+            {
                 expired.push(key);
             }
         }
@@ -239,7 +266,6 @@ impl GlobalUdpTable {
         tx: &mpsc::Sender<MuxFrame>,
     ) -> Option<Arc<UdpNatEntry>> {
         let now_ms = self.now_ms();
-        let idle_ms = u64::try_from(XUDP_IDLE_TIMEOUT.as_millis()).unwrap_or(120_000);
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.entries.get(&key) {
@@ -255,7 +281,7 @@ impl GlobalUdpTable {
         if let UdpNatKey::Xudp { uuid, .. } = key {
             let cur_count = guard.xudp_counts.get(&uuid).copied().unwrap_or(0);
             if cur_count >= MAX_PER_UUID_XUDP_SESSIONS {
-                guard.prune_idle(now_ms, idle_ms);
+                guard.prune_idle(now_ms);
                 let after_prune = guard.xudp_counts.get(&uuid).copied().unwrap_or(0);
                 if after_prune >= MAX_PER_UUID_XUDP_SESSIONS {
                     return None;
@@ -264,7 +290,7 @@ impl GlobalUdpTable {
         }
 
         if guard.entries.len() >= MAX_GLOBAL_UDP_SESSIONS {
-            guard.prune_idle(now_ms, idle_ms);
+            guard.prune_idle(now_ms);
             if guard.entries.len() >= MAX_GLOBAL_UDP_SESSIONS {
                 // Fail closed instead of evicting other users' active NAT sessions (SEC-09).
                 return None;
@@ -305,11 +331,12 @@ impl GlobalUdpTable {
         }
     }
 
-    fn remove_if_idle(&self, key: UdpNatKey, idle_ms: u64) {
+    fn remove_if_idle(&self, key: UdpNatKey) {
         let now_ms = self.now_ms();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let is_idle = guard.entries.get(&key).is_some_and(|entry| {
-            now_ms.saturating_sub(entry.last_active_ms.load(Ordering::Relaxed)) >= idle_ms
+            now_ms.saturating_sub(entry.last_active_ms.load(Ordering::Relaxed))
+                >= entry.idle_timeout_ms()
         });
         if is_idle {
             if let Some(removed) = guard.remove_entry(&key) {
@@ -325,7 +352,7 @@ struct QueuedMuxPayload {
 }
 
 type TcpSubstreamEntry = (mpsc::Sender<QueuedMuxPayload>, JoinHandle<()>);
-type SharedResolvedUdpTarget = Arc<Mutex<Option<(VlessAddress, u16, SocketAddr)>>>;
+type SharedResolvedUdpTarget = Arc<Mutex<Option<(VlessAddress, u16, SocketAddr, RouteProfile)>>>;
 
 struct UdpSessionHandle {
     key: UdpNatKey,
@@ -926,17 +953,17 @@ async fn dispatch_udp_payload(
     let cached_hit = {
         let guard = sub.resolved_cache.lock().unwrap_or_else(|e| e.into_inner());
         match &*guard {
-            Some((cached_addr, cached_port, cached_sock))
+            Some((cached_addr, cached_port, cached_sock, cached_profile))
                 if cached_addr == &target.address && *cached_port == target.port =>
             {
-                Some(*cached_sock)
+                Some((*cached_sock, *cached_profile))
             }
             _ => None,
         }
     };
 
-    let dest_sock = if let Some(sock_addr) = cached_hit {
-        Some(sock_addr)
+    let dest_info = if let Some(hit) = cached_hit {
+        Some(hit)
     } else if let Some(resolved) = state.egress_ctx.try_resolve_cached_and_validate(
         &target.address,
         target.port,
@@ -948,9 +975,10 @@ async fn dispatch_udp_payload(
             // Denied by egress policy or negative DNS cache: return BEFORE allocating NAT entry (SEC-09).
             return;
         };
+        let profile = resolved.profile;
         let mut guard = sub.resolved_cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((target.address.clone(), target.port, sa));
-        Some(sa)
+        *guard = Some((target.address.clone(), target.port, sa, profile));
+        Some((sa, profile))
     } else {
         // 2. DNS cache miss: resolve and validate egress FIRST, only then allocate NAT entry.
         let Ok(permit) = Arc::clone(&state.udp_dns_sem).try_acquire_owned() else {
@@ -987,17 +1015,21 @@ async fn dispatch_udp_payload(
             let Some(&sock_addr) = resolved.addrs.first() else {
                 return;
             };
+            let profile = resolved.profile;
             {
                 let mut guard = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some((target_owned.address, target_owned.port, sock_addr));
+                *guard = Some((target_owned.address, target_owned.port, sock_addr, profile));
             }
             let Some(entry) = table.get_or_insert(key, session_id, &mux_tx) else {
                 m.inc_xudp_dropped();
                 return;
             };
+            entry.apply_profile(profile, sock_addr.port());
+            let udp_buf = effective_udp_buffer_bytes(UDP_SOCKET_BUFFER_BYTES, profile);
             let Some(sock) = ensure_udp_socket_and_spawn_reader(
                 key,
                 sock_addr.is_ipv6(),
+                udp_buf,
                 entry,
                 table,
                 egress,
@@ -1014,7 +1046,7 @@ async fn dispatch_udp_payload(
         return;
     };
 
-    let Some(dest_sock) = dest_sock else {
+    let Some((dest_sock, profile)) = dest_info else {
         return;
     };
     let Some(entry) = state
@@ -1028,10 +1060,13 @@ async fn dispatch_udp_payload(
         state.metrics.inc_xudp_dropped();
         return;
     }
+    entry.apply_profile(profile, dest_sock.port());
+    let udp_buf = effective_udp_buffer_bytes(UDP_SOCKET_BUFFER_BYTES, profile);
 
     let Some(sock) = ensure_udp_socket_and_spawn_reader(
         sub.key,
         dest_sock.is_ipv6(),
+        udp_buf,
         entry,
         Arc::clone(&state.udp_table),
         state.egress_ctx.clone(),
@@ -1050,6 +1085,7 @@ async fn dispatch_udp_payload(
 async fn ensure_udp_socket_and_spawn_reader(
     key: UdpNatKey,
     is_ipv6: bool,
+    udp_buf_bytes: usize,
     entry: Arc<UdpNatEntry>,
     udp_table: Arc<GlobalUdpTable>,
     egress_ctx: EgressContext,
@@ -1074,7 +1110,7 @@ async fn ensure_udp_socket_and_spawn_reader(
 
     let bind_addr = if is_ipv6 { "[::]:0" } else { "0.0.0.0:0" };
     let sock = Arc::new(UdpSocket::bind(bind_addr).await.ok()?);
-    tune_udp_socket(&sock, XUDP_UDP_SOCKET_BUFFER_BYTES);
+    tune_udp_socket(&sock, udp_buf_bytes);
     *guard = Some(Arc::clone(&sock));
 
     let reader_sock = Arc::clone(&sock);
@@ -1082,20 +1118,38 @@ async fn ensure_udp_socket_and_spawn_reader(
     let policy = egress_ctx.build_policy();
     let join_handle = tokio::spawn(async move {
         let mut buf = Zeroizing::new(vec![0u8; MAX_UDP_DATAGRAM_BYTES]);
-        let idle_ms = u64::try_from(XUDP_IDLE_TIMEOUT.as_millis()).unwrap_or(120_000);
         loop {
-            match tokio::time::timeout(XUDP_IDLE_TIMEOUT, reader_sock.recv_from(&mut buf)).await {
+            let cur_idle = Duration::from_millis(reader_entry.idle_timeout_ms());
+            match tokio::time::timeout(cur_idle, reader_sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, peer))) => {
                     let Some(slice) = buf.get(..n) else {
                         break;
                     };
-                    // SEC-10: Filter incoming Full-Cone UDP peer through EgressPolicy before
-                    // refreshing idle timer or relaying to client.
+                    // SEC-10: Filter incoming Full-Cone UDP peer through anti-SSRF EgressPolicy
+                    // before refreshing idle timer or relaying to client.
                     let Ok(validated_peer) =
                         policy.validate_target(peer.ip(), peer.port(), TransportProtocol::Udp)
                     else {
                         continue;
                     };
+                    // Drop unsolicited UDP/443 replies when this NAT entry has never been
+                    // authorized for UDP/443 and the active routing policy denies UDP/443.
+                    if validated_peer.port() == 443
+                        && !reader_entry.allows_udp_443()
+                        && egress_ctx
+                            .route_table
+                            .evaluate(
+                                None,
+                                validated_peer.ip(),
+                                443,
+                                TransportProtocol::Udp,
+                                egress_ctx.block_quic,
+                            )
+                            .deny
+                            .is_some()
+                    {
+                        continue;
+                    }
                     let active = {
                         let mut sink_guard = reader_entry
                             .active_sink
@@ -1142,6 +1196,7 @@ async fn ensure_udp_socket_and_spawn_reader(
                 Err(_) => {
                     let now_ms = udp_table.now_ms();
                     let last_ms = reader_entry.last_active_ms.load(Ordering::Relaxed);
+                    let idle_ms = reader_entry.idle_timeout_ms();
                     if now_ms.saturating_sub(last_ms) < idle_ms {
                         continue;
                     }
@@ -1158,7 +1213,7 @@ async fn ensure_udp_socket_and_spawn_reader(
             &reader_entry.v4_sock
         };
         *exit_slot.lock().await = None;
-        udp_table.remove_if_idle(key, idle_ms);
+        udp_table.remove_if_idle(key);
     });
 
     let abort_slot = if is_ipv6 {
@@ -1220,10 +1275,11 @@ async fn run_mux_tcp_substream(
         return;
     }
 
+    let keepalive = effective_tcp_keepalive(egress.tcp_keepalive, resolved.profile);
     let Some(upstream) = connect_happy_eyeballs_with_options(
         &resolved.addrs,
         egress.happy_eyeballs_delay,
-        egress.tcp_keepalive,
+        keepalive,
     )
     .await
     else {
@@ -1362,5 +1418,49 @@ async fn pump_mux_tcp_downlink(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_nat_entry_tracks_voip_idle_timeout_and_port_443_allowance() {
+        let (tx, _rx) = mpsc::channel::<MuxFrame>(4);
+        let entry = UdpNatEntry::new(0, 1, tx);
+        assert_eq!(entry.idle_timeout_ms(), 120_000);
+        assert!(!entry.allows_udp_443());
+
+        entry.apply_profile(RouteProfile::Voip, 443);
+        assert_eq!(entry.idle_timeout_ms(), 300_000);
+        assert!(entry.allows_udp_443());
+
+        // Subsequent non-VoIP packets must never shrink idle timeout or revoke port-443 allowance.
+        entry.apply_profile(RouteProfile::Allow, 53);
+        assert_eq!(entry.idle_timeout_ms(), 300_000);
+        assert!(entry.allows_udp_443());
+
+        // Per-entry prune_idle respects the extended 300s timeout on VoIP entries.
+        let mut state = UdpTableState::default();
+        let (tx2, _rx2) = mpsc::channel::<MuxFrame>(4);
+        let std_entry = Arc::new(UdpNatEntry::new(0, 2, tx2));
+        let k_voip = UdpNatKey::Local {
+            tunnel_id: 1,
+            session_id: 1,
+        };
+        let k_std = UdpNatKey::Local {
+            tunnel_id: 1,
+            session_id: 2,
+        };
+        state.entries.insert(k_voip, Arc::new(entry));
+        state.entries.insert(k_std, std_entry);
+
+        state.prune_idle(150_000);
+        assert!(state.entries.contains_key(&k_voip));
+        assert!(!state.entries.contains_key(&k_std));
+
+        state.prune_idle(300_000);
+        assert!(!state.entries.contains_key(&k_voip));
     }
 }

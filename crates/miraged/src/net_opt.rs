@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io;
 
+use mirage_core::routing::RouteProfile;
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -34,6 +35,44 @@ pub const DIRECT_COPY_CHUNK_SIZE: usize = 64 * 1024;
 /// Default UDP socket receive/send buffer request (`2 MiB`) for bursty QUIC / XUDP traffic.
 /// The OS kernel silently clamps this to `net.core.{rmem,wmem}_max`.
 pub const UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Lower-bufferbloat UDP socket buffer size (`512 KiB`) for `gaming` profile.
+pub const GAMING_UDP_SOCKET_BUFFER_BYTES: usize = 512 * 1024;
+
+/// Minimum UDP/XUDP NAT idle timeout applied to `voip` and `gaming` profiles.
+pub const VOIP_GAMING_MIN_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum TCP keepalive idle interval applied to `voip` and `gaming` signaling streams.
+pub const VOIP_GAMING_MAX_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// Computes the effective TCP keepalive idle interval for `profile`.
+#[must_use]
+pub fn effective_tcp_keepalive(base: Duration, profile: RouteProfile) -> Duration {
+    match profile {
+        RouteProfile::Voip | RouteProfile::Gaming if !base.is_zero() => {
+            base.min(VOIP_GAMING_MAX_TCP_KEEPALIVE)
+        }
+        _ => base,
+    }
+}
+
+/// Computes the effective UDP/XUDP idle timeout for `profile`.
+#[must_use]
+pub fn effective_udp_idle_timeout(base: Duration, profile: RouteProfile) -> Duration {
+    match profile {
+        RouteProfile::Voip | RouteProfile::Gaming => base.max(VOIP_GAMING_MIN_UDP_IDLE_TIMEOUT),
+        _ => base,
+    }
+}
+
+/// Computes the effective UDP socket buffer request for `profile`.
+#[must_use]
+pub fn effective_udp_buffer_bytes(base: usize, profile: RouteProfile) -> usize {
+    match profile {
+        RouteProfile::Gaming => base.min(GAMING_UDP_SOCKET_BUFFER_BYTES),
+        _ => base,
+    }
+}
 
 /// Creates and binds a non-blocking `TcpListener` with `SO_REUSEADDR` (Unix) and an
 /// explicit accept backlog (minimum `128`).
@@ -507,5 +546,47 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn route_profile_tuning_helpers_adjust_voip_and_gaming_only() {
+        assert_eq!(
+            effective_tcp_keepalive(Duration::from_secs(30), RouteProfile::Voip),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            effective_tcp_keepalive(Duration::from_secs(10), RouteProfile::Gaming),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            effective_tcp_keepalive(Duration::ZERO, RouteProfile::Voip),
+            Duration::ZERO
+        );
+        assert_eq!(
+            effective_tcp_keepalive(Duration::from_secs(30), RouteProfile::Streaming),
+            Duration::from_secs(30)
+        );
+
+        assert_eq!(
+            effective_udp_idle_timeout(Duration::from_secs(120), RouteProfile::Voip),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            effective_udp_idle_timeout(Duration::from_secs(600), RouteProfile::Gaming),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            effective_udp_idle_timeout(Duration::from_secs(120), RouteProfile::Streaming),
+            Duration::from_secs(120)
+        );
+
+        assert_eq!(
+            effective_udp_buffer_bytes(UDP_SOCKET_BUFFER_BYTES, RouteProfile::Gaming),
+            GAMING_UDP_SOCKET_BUFFER_BYTES
+        );
+        assert_eq!(
+            effective_udp_buffer_bytes(UDP_SOCKET_BUFFER_BYTES, RouteProfile::Voip),
+            UDP_SOCKET_BUFFER_BYTES
+        );
     }
 }

@@ -19,6 +19,7 @@ use mirage_core::reality::{
     AuthenticatedClient, ClientFlightStatus, RealityAuthParams, RealityTlsReader,
     RealityTlsSession, RealityTlsWriter, ReplayCache, ReplayOutcome,
 };
+use mirage_core::routing::RouteProfile;
 use mirage_core::tls_parser::{
     inspect_client_hello, parse_dest_server_flight, ClientHelloInfo, DestServerProfile,
     FallbackReason, InspectOutcome, OfferedAlpn, ServerFlightStatus, Tls13CipherSuiteId,
@@ -41,6 +42,7 @@ use crate::error::DaemonError;
 use crate::metrics::Metrics;
 use crate::mux::{relay_vless_mux, GlobalUdpTable, MuxTunnelArgs};
 use crate::net_opt::{
+    effective_tcp_keepalive, effective_udp_buffer_bytes, effective_udp_idle_timeout,
     relay_direct_copy, timeout_with_half_close, tune_tcp_stream, tune_udp_socket, HalfCloseSignal,
     UDP_SOCKET_BUFFER_BYTES,
 };
@@ -1075,6 +1077,7 @@ async fn drive_authenticated_session(
                 req,
                 trailing_app_data,
                 targets: &resolved.addrs,
+                profile: resolved.profile,
                 config,
                 metrics: Arc::clone(&metrics),
             })
@@ -1082,13 +1085,20 @@ async fn drive_authenticated_session(
         }
         VlessCommand::Udp => {
             metrics.inc_vless_udp_sessions();
+            let tuning = UdpRelayTuning {
+                idle_timeout: effective_udp_idle_timeout(
+                    config.udp_idle_timeout(),
+                    resolved.profile,
+                ),
+                buf_bytes: effective_udp_buffer_bytes(UDP_SOCKET_BUFFER_BYTES, resolved.profile),
+            };
             relay_vless_udp(
                 client,
                 tls_reader,
                 tls_writer,
                 trailing_app_data,
                 &resolved.addrs,
-                config.udp_idle_timeout(),
+                tuning,
                 &metrics,
             )
             .await;
@@ -1186,6 +1196,7 @@ struct VlessTcpArgs<'a> {
     req: Box<VlessRequest>,
     trailing_app_data: Zeroizing<Vec<u8>>,
     targets: &'a [SocketAddr],
+    profile: RouteProfile,
     config: &'a Config,
     metrics: Arc<Metrics>,
 }
@@ -1198,16 +1209,15 @@ async fn relay_vless_tcp(args: VlessTcpArgs<'_>) {
         req,
         mut trailing_app_data,
         targets,
+        profile,
         config,
         metrics,
     } = args;
 
-    let Some(upstream) = connect_happy_eyeballs_with_options(
-        targets,
-        config.happy_eyeballs_delay(),
-        config.tcp_keepalive(),
-    )
-    .await
+    let keepalive = effective_tcp_keepalive(config.tcp_keepalive(), profile);
+    let Some(upstream) =
+        connect_happy_eyeballs_with_options(targets, config.happy_eyeballs_delay(), keepalive)
+            .await
     else {
         trailing_app_data.zeroize();
         return;
@@ -1800,7 +1810,7 @@ async fn relay_vision_downlink(
     }
 }
 
-async fn bind_and_connect_udp(targets: &[SocketAddr]) -> Option<UdpSocket> {
+async fn bind_and_connect_udp(targets: &[SocketAddr], udp_buf_bytes: usize) -> Option<UdpSocket> {
     for &target in targets {
         let bind_addr = if target.is_ipv6() {
             "[::]:0"
@@ -1810,7 +1820,7 @@ async fn bind_and_connect_udp(targets: &[SocketAddr]) -> Option<UdpSocket> {
         let Ok(sock) = UdpSocket::bind(bind_addr).await else {
             continue;
         };
-        tune_udp_socket(&sock, UDP_SOCKET_BUFFER_BYTES);
+        tune_udp_socket(&sock, udp_buf_bytes);
         if sock.connect(target).await.is_ok() {
             return Some(sock);
         }
@@ -1846,16 +1856,23 @@ async fn send_udp_datagram(sock: &UdpSocket, pkt: &[u8]) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UdpRelayTuning {
+    idle_timeout: Duration,
+    buf_bytes: usize,
+}
+
 async fn relay_vless_udp(
     client: TcpStream,
     mut tls_reader: RealityTlsReader,
     mut tls_writer: RealityTlsWriter,
     mut trailing_app_data: Zeroizing<Vec<u8>>,
     targets: &[SocketAddr],
-    udp_idle_timeout: Duration,
+    tuning: UdpRelayTuning,
     metrics: &Metrics,
 ) {
-    let Some(udp_sock) = bind_and_connect_udp(targets).await else {
+    let udp_idle_timeout = tuning.idle_timeout;
+    let Some(udp_sock) = bind_and_connect_udp(targets, tuning.buf_bytes).await else {
         trailing_app_data.zeroize();
         return;
     };
