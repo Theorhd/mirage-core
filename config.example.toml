@@ -72,6 +72,11 @@ allow_smtp_port_25 = false
 # HTTPS/TCP + XTLS-Vision DirectCopy (eliminates QUIC-over-TCP stuttering).
 block_quic = true
 
+# Optional per-domain/CIDR/port routing & profile policy file (path relative to
+# this config file or absolute; reloaded atomically on SIGHUP).
+# Overrides `block_quic` per rule while keeping anti-SSRF strictly enforced.
+# route_rules = "/run/secrets/route-rules.conf"
+
 # Outbound IP family strategy: "prefer_v4" (default), "prefer_v6", or "v4_only".
 ip_strategy = "prefer_v4"
 

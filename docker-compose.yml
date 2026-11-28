@@ -29,6 +29,10 @@ services:
     secrets:
       - source: miraged_config
         target: config.toml
+      # Optional: uncomment to mount `route-rules.conf` read-only at /run/secrets/route-rules.conf
+      # and set `route_rules = "/run/secrets/route-rules.conf"` in [vless] of config.toml.
+      # - source: miraged_route_rules
+      #   target: route-rules.conf
     restart: unless-stopped
 
 secrets:
@@ -37,3 +41,5 @@ secrets:
     #   install -d -m 0700 ./secrets
     #   install -m 0400 -o 65534 -g 65534 config.toml ./secrets/config.toml
     file: ./secrets/config.toml
+  # miraged_route_rules:
+  #   file: ./route-rules.conf

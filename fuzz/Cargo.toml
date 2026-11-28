@@ -67,3 +67,10 @@ path = "fuzz_targets/config_toml.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "route_rules"
+path = "fuzz_targets/route_rules.rs"
+test = false
+doc = false
+bench = false
